@@ -112,13 +112,15 @@ export class DeliveryQueues {
     if (this.closed) return;
     const state = this.state(target.id);
     if (state.seen.has(eventId)) return;
+    // A capacity refusal delivers nothing, so it must not consume the dedup window: recording the
+    // id here would suppress a later duplicate frame after the backlog drains.
+    if (state.pending >= MAX_PENDING_PER_SUBSCRIPTION) return;
     state.seen.add(eventId);
     state.order.push(eventId);
     if (state.order.length > MAX_RECENT_EVENT_IDS) {
       const expired = state.order.shift();
       if (expired) state.seen.delete(expired);
     }
-    if (state.pending >= MAX_PENDING_PER_SUBSCRIPTION) return;
     const body = JSON.stringify({
       eventId,
       timestamp,
