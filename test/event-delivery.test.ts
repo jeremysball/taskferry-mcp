@@ -33,7 +33,9 @@ async function settle(queues: DeliveryQueues, flush: () => void) {
   const done = queues.waitForIdle().then(() => {
     idle = true;
   });
+  const deadline = Date.now() + 10_000;
   while (!idle) {
+    assert.ok(Date.now() < deadline, 'delivery queue did not drain');
     flush();
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
