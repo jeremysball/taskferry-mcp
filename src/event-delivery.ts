@@ -113,7 +113,7 @@ export class DeliveryQueues {
     const state = this.state(target.id);
     if (state.seen.has(eventId)) return;
     // A capacity refusal delivers nothing, so it must not consume the dedup window: recording the
-    // id here would suppress the retry that arrives once the backlog drains.
+    // id here would suppress a later duplicate frame after the backlog drains.
     if (state.pending >= MAX_PENDING_PER_SUBSCRIPTION) return;
     state.seen.add(eventId);
     state.order.push(eventId);
