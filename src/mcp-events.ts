@@ -19,6 +19,15 @@ import { inAllowedRoot } from './scope.ts';
 import { buildToolScope, type ToolScope } from './tools-shared.ts';
 import type { Json } from './daemon.ts';
 import {
+  MatchDiagnostics,
+  diagnosticId,
+  emitDiagnostic,
+  matchRecordLimit,
+  wireId,
+  type DiagnosticSink,
+  type EventDiagnosticsOptions,
+} from './event-diagnostics.ts';
+import {
   CallbackError,
   parseWebhookSecret,
   postCallback,
@@ -34,6 +43,11 @@ const VERIFY_TIMEOUT_MS = 10_000;
 const DELIVERY_ATTEMPTS = 5;
 const DELIVERY_BASE_DELAY_MS = 500;
 const DELIVERY_MAX_DELAY_MS = 8000;
+
+// Single source of truth for match outcomes: the counter object and `matches()` derive from it, so
+// adding an outcome cannot silently drift into an unreported bucket.
+export const MATCH_REASONS = ['matched', 'event_name', 'expired', 'scope', 'directory'] as const;
+export type MatchReason = (typeof MATCH_REASONS)[number];
 
 export type ListParams = { cursor?: string | null };
 export type SubscribeParams = {
@@ -53,6 +67,9 @@ export type EventServiceOptions = {
   sender?: CallbackSender;
   now?: () => Date;
   delivery?: Partial<RetryPolicy>;
+  // Diagnostics are best-effort and configurable: an injected sink plus a per-event cap on match
+  // records. They never carry payloads, URLs, secrets, raw errors, or raw task ids.
+  diagnostics?: EventDiagnosticsOptions;
 };
 
 const invalidParams = (message: string) => new ProtocolError(-32602, message);
@@ -120,6 +137,8 @@ export class EventService {
   private readonly scopes = new Map<string, ToolScope>();
   private readonly verifyCacheTtlMs: number;
   private readonly verifyTimeoutMs: number;
+  private readonly diagnostics: DiagnosticSink | undefined;
+  private readonly maxMatchRecords: number;
   private stream: DaemonEventStream | null = null;
   private chain: Promise<void> = Promise.resolve();
 
@@ -132,13 +151,19 @@ export class EventService {
     this.now = options.now ?? (() => new Date());
     this.verifyCacheTtlMs = VERIFY_CACHE_TTL_MS;
     this.verifyTimeoutMs = VERIFY_TIMEOUT_MS;
-    this.queues = new DeliveryQueues(this.sender, {
-      attempts: DELIVERY_ATTEMPTS,
-      baseDelayMs: DELIVERY_BASE_DELAY_MS,
-      maxDelayMs: DELIVERY_MAX_DELAY_MS,
-      now: this.now,
-      ...options.delivery,
-    });
+    this.diagnostics = options.diagnostics?.sink;
+    this.maxMatchRecords = matchRecordLimit(options.diagnostics?.maxMatchRecords);
+    this.queues = new DeliveryQueues(
+      this.sender,
+      {
+        attempts: DELIVERY_ATTEMPTS,
+        baseDelayMs: DELIVERY_BASE_DELAY_MS,
+        maxDelayMs: DELIVERY_MAX_DELAY_MS,
+        now: this.now,
+        ...options.delivery,
+      },
+      this.diagnostics,
+    );
     // Persisted subscriptions must be matchable before the first request after a restart. Both
     // surfaces share the same workspace allowlist, but only the configured ones get a principal.
     const scope = buildToolScope(config);
@@ -154,11 +179,13 @@ export class EventService {
   start() {
     try {
       if (this.store.list().length > 0) this.ensureStream();
-    } catch (error) {
-      console.error(
-        'MCP events state could not be loaded; event delivery is paused:',
-        error instanceof Error ? error.message : String(error),
-      );
+    } catch {
+      // One structured record instead of a raw line, so a JSON-consuming pipeline sees the pause.
+      emitDiagnostic(this.diagnostics, () => ({
+        stage: 'start',
+        ts: this.now().toISOString(),
+        disposition: 'state_unreadable',
+      }));
     }
   }
 
@@ -233,11 +260,39 @@ export class EventService {
     const delivery = event && deliveryFor(event);
     if (!event || !delivery) return;
     const eventId = eventIdFor(event);
-    const now = this.now().getTime();
+    const at = this.now();
+    const now = at.getTime();
+    // Built inside each record callback: a hashing failure is a diagnostic failure, not a
+    // dispatch failure.
+    const correlate = () => ({
+      ts: at.toISOString(),
+      taskId: diagnosticId(event.taskId),
+      eventId: wireId(eventId),
+    });
+    emitDiagnostic(this.diagnostics, () => ({ stage: 'received', ...correlate() }));
+    const counts = Object.fromEntries(MATCH_REASONS.map((reason) => [reason, 0])) as Record<
+      MatchReason,
+      number
+    >;
+    const matches = new MatchDiagnostics(this.diagnostics, this.maxMatchRecords);
     for (const subscription of this.store.list()) {
-      if (!(await this.matches(subscription, event, delivery, now))) continue;
+      const reason = await this.matches(subscription, event, delivery, now);
+      counts[reason] += 1;
+      if (reason !== 'matched') continue;
+      matches.match(() => ({
+        stage: 'match',
+        ...correlate(),
+        subscriptionId: wireId(subscription.id),
+        reason,
+      }));
       this.queues.enqueue(subscription, delivery, eventId, event.occurredAt);
     }
+    emitDiagnostic(this.diagnostics, () => ({
+      stage: 'summary',
+      ...correlate(),
+      ...counts,
+      suppressed_matches: matches.suppressedCount,
+    }));
   }
 
   private async matches(
@@ -245,13 +300,17 @@ export class EventService {
     event: { directory: string },
     delivery: DeliveryEvent,
     now: number,
-  ) {
-    if (subscription.name !== delivery.name) return false;
-    if (subscription.refreshBefore && Date.parse(subscription.refreshBefore) <= now) return false;
+  ): Promise<MatchReason> {
+    if (subscription.name !== delivery.name) return 'event_name';
+    if (subscription.refreshBefore && Date.parse(subscription.refreshBefore) <= now)
+      return 'expired';
     const scope = this.scopes.get(subscription.principal);
-    if (!scope || !(await inAllowedRoot(scope.allowDirectories, event.directory))) return false;
+    if (!scope || !(await inAllowedRoot(scope.allowDirectories, event.directory))) return 'scope';
     const filter = subscription.arguments.directory;
-    return typeof filter !== 'string' || inAllowedRoot([filter], event.directory);
+    if (typeof filter === 'string' && !(await inAllowedRoot([filter], event.directory))) {
+      return 'directory';
+    }
+    return 'matched';
   }
 
   private async verify(

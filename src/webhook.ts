@@ -272,7 +272,7 @@ export async function resolveCallbackTarget(
   return { url, host, addresses, address: chosen.address, family: chosen.family === 6 ? 6 : 4 };
 }
 
-function reasonForError(error: unknown): CallbackFailureReason {
+export function reasonForError(error: unknown): CallbackFailureReason {
   if (error instanceof CallbackError) return error.reason;
   const code = (error as { code?: string } | undefined)?.code ?? '';
   if (code === 'ETIMEDOUT' || code === 'ESOCKETTIMEDOUT') return 'timeout';

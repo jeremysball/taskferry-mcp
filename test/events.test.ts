@@ -16,6 +16,7 @@ import {
 import { startSurfaces } from '../src/server.ts';
 import { DaemonEventStream } from '../src/daemon-events.ts';
 import { EventService } from '../src/mcp-events.ts';
+import { diagnosticId, wireId } from '../src/event-diagnostics.ts';
 import {
   CallbackError,
   parseWebhookSecret,
@@ -564,5 +565,65 @@ test('the daemon event stream subscribes to all directories and forwards event f
   } finally {
     stream.stop();
     await daemon.close();
+  }
+});
+
+test('event diagnostics correlate with receiver ids and stay sanitized', async () => {
+  const app = await fixture();
+  const taskId = 'task-diagnostics-private';
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => lines.push(args.join(' '));
+  try {
+    const subscription = await app.subscribe();
+    assert.ok(subscription.result);
+    const subscriptionId = String(subscription.result?.id);
+    assert.match(subscriptionId, /^sub_/);
+    let attempts = 0;
+    app.setHandler(() => {
+      attempts += 1;
+      return { status: attempts === 1 ? 500 : 200, body: SECRET };
+    });
+    await app.events.ingest(taskState(taskId, DONE, app.workspace, 1));
+    await waitFor(() => attempts === 2, 'diagnostic delivery');
+    await app.events.ingest(taskState('unmatched-private', 'crashed', app.workspace, 2));
+    await new Promise((resolve) => setImmediate(resolve));
+    const records = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    const receipt = records.find(
+      (record) => record.stage === 'received' && record.taskId === diagnosticId(taskId),
+    );
+    assert.ok(receipt);
+    assert.match(String(receipt.eventId), /^evt_[0-9a-f]{32}$/);
+    const callbacks = records.filter(
+      (record) => record.stage === 'callback' && record.eventId === receipt.eventId,
+    );
+    assert.deepEqual(callbacks.map((record) => record.attempt).sort(), [1, 2]);
+    assert.ok(callbacks.every((record) => record.subscriptionId === wireId(subscriptionId)));
+    assert.ok(
+      records.some(
+        (record) =>
+          record.stage === 'queue' &&
+          record.disposition === 'enqueued' &&
+          record.eventId === receipt.eventId,
+      ),
+    );
+    const summary = records.find(
+      (record) => record.stage === 'summary' && record.taskId === diagnosticId('unmatched-private'),
+    );
+    assert.ok(summary);
+    assert.equal(summary.event_name, 1);
+    assert.equal(summary.matched, 0);
+    assert.equal(summary.suppressed_matches, 0);
+    assert.ok(records.every((record) => typeof record.ts === 'string'));
+    const text = lines.join('\n');
+    // The subscription id is an opaque wire id the receiver already sees; the raw task id, the
+    // workspace path, the callback URL and the secret never reach a diagnostic line.
+    for (const secret of [SECRET, CALLBACK, app.workspace, taskId]) {
+      assert.ok(!text.includes(secret));
+    }
+    assert.ok(text.includes(subscriptionId));
+  } finally {
+    console.error = original;
+    await app.close();
   }
 });
